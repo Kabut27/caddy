@@ -7,27 +7,18 @@
 #            ws / httpupgrade ─► http://127.0.0.1:PORT   (Upgrade handled automatically)
 #            grpc / xhttp     ─► h2c://127.0.0.1:PORT    (HTTP/2 cleartext, no buffering)
 #            panel / sub      ─► http://127.0.0.1:PORT
+#            custom.d/*.caddy ─► preserved external routes (e.g. webhooks / bots)
 #            reality          ─► caddy-l4 routes the chosen SNI(s) to a REALITY inbound
 #            browsers         ─► camouflage website
 #
-#   v5.3.0: any custom SNI / Host from clients is accepted (fallback_sni + catch-all site)
-#   v5.4.0: real client IP forwarded to backends (X-Real-IP + X-Forwarded-For)
-#   v5.5.0: optional VLESS REALITY on :443 — caddy-l4 routes the chosen SNI(s) to a REALITY inbound
-#   v5.6.0: Cloudflare token pre-flight check, port collision checks, plain HTTP catch-all,
-#           live backend/SSL health check, CLI subcommands, auto-swap & Go cache cleanup,
-#           backup restore, and clean uninstall
-#   v5.7.0: review pass —
-#           · removed the file logger (root-run `caddy validate` created root-owned log files that
-#             could stop Caddy from starting, and journalctl lost Caddy's logs); journald rotates
-#           · restore now brings back the matching settings, not only the Caddyfile
-#           · full reconfigure no longer reports false port conflicts from the old setup
-#           · fixed errexit bugs in the xcaddy/swap cleanup path
-#           · Cloudflare token is masked; systemd drop-in tolerates a missing env file
-#           · safer self-update (syntax check, never downgrades), single-instance lock,
-#             dependency check, apt lock wait, SSL days-left, live health in the final summary
-#   v5.7.1: REALITY SNI list accepts wildcards (*.example.com) so every subdomain reaches the inbound
-#   v5.7.2: typing just www.example.com offers to route all its subdomains automatically
-#   v5.7.3: subdomains are added automatically (no question): www.example.com → + *.example.com + example.com
+#   v5.8.0: review & hardening pass —
+#           · preserved external routes via /etc/caddy/custom.d/*.caddy (never overwritten)
+#           · deterministic route ordering (subdomains first, then longest paths first)
+#           · CADDY_HTTPS_PORT validated in REALITY & free_ports() checks
+#           · local --resolve HTTPS verification (works behind NAT / Cloudflare proxy)
+#           · strict FALLBACK_DIR validation, single-location CF_API_TOKEN (/etc/caddy/caddy.env),
+#             leak-free xcaddy swap cleanup on any exit, per-apply backup timestamps + env rollback,
+#             update confirmation, and Caddy binary upgrade command/menu option
 #
 
 set -Eeuo pipefail
@@ -37,18 +28,21 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) ))
   exit 1
 fi
 
-readonly VERSION="5.7.3"
+readonly VERSION="5.8.0"
 readonly REPO_RAW="https://raw.githubusercontent.com/Kabut27/caddy/main"
 readonly CADDYFILE="/etc/caddy/Caddyfile"
 readonly CADDY_ENV="/etc/caddy/caddy.env"
+readonly CUSTOM_DIR="/etc/caddy/custom.d"
 readonly STATE_DIR="/etc/caddy-deploy"
 readonly CONF_FILE="${STATE_DIR}/config.env"
 readonly LOC_FILE="${STATE_DIR}/locations.tsv"
 readonly BACKUP_DIR="${STATE_DIR}/backups"
 readonly LOCK_FILE="/run/caddy-sh.lock"
 readonly BUILD_SWAP="/swapfile.caddy-build"
-TS="$(date +%Y%m%d-%H%M%S)"
-readonly TS
+
+# Globals used by xcaddy cleanup trap
+_BUILD_TMP_DIR=""
+_BUILD_TMP_SWAP=""
 
 # ───────────────────────────── UI helpers ─────────────────────────────
 if [[ -t 1 ]]; then
@@ -87,7 +81,6 @@ ask() {
   fi
 }
 
-# Like ask, but the typed value is hidden and the current value is shown masked.
 ask_secret() {
   local prompt="$1" cur="${2:-}" ans hint=""
   if [[ -n "$cur" ]]; then
@@ -111,6 +104,16 @@ valid_port()  { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_host()  { [[ "$1" =~ ^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]+)$ ]]; }
 valid_path()  { [[ "$1" =~ ^/[A-Za-z0-9._~/@:+-]+$ ]]; }
 valid_email() { [[ -z "$1" || "$1" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; }
+
+valid_fallback_dir() {
+  local d="${1%/}"
+  [[ -n "$d" && "$d" == /* && ! "$d" =~ [[:space:]\"\'\;\`\$] ]] || return 1
+  case "$d" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/www)
+      return 1 ;;
+  esac
+  return 0
+}
 
 normalize_path() {
   local p="$1"
@@ -148,7 +151,6 @@ save_state() {
     printf 'ENABLE_FALLBACK=%q\n' "$ENABLE_FALLBACK"
     printf 'FALLBACK_DIR=%q\n' "$FALLBACK_DIR"
     printf 'USE_WILDCARD=%q\n' "$USE_WILDCARD"
-    printf 'CF_API_TOKEN=%q\n' "$CF_API_TOKEN"
     printf 'PLAIN_HTTP=%q\n' "$PLAIN_HTTP"
     printf 'ENABLE_MIXED_L4=%q\n' "$ENABLE_MIXED_L4"
     printf 'MIXED_PORT=%q\n' "$MIXED_PORT"
@@ -163,12 +165,25 @@ save_state() {
   for i in "${!LOC_KEYS[@]}"; do
     printf '%s\t%s\t%s\n' "${LOC_KEYS[$i]}" "${LOC_PORTS[$i]}" "${LOC_TYPES[$i]}" >> "$LOC_FILE"
   done
+  chmod 600 "$LOC_FILE"
+}
+
+load_cf_env() {
+  local tok=""
+  [[ -f "$CADDY_ENV" ]] || return 0
+  tok="$(sed -n 's/^CF_API_TOKEN=//p' "$CADDY_ENV" | head -n1)"
+  if [[ -n "$tok" ]]; then
+    CF_API_TOKEN="$tok"
+    export CF_API_TOKEN
+  fi
 }
 
 load_state() {
   local k q t
+  CF_API_TOKEN=""
   # shellcheck disable=SC1090
   source "$CONF_FILE"
+  [[ "$USE_WILDCARD" == "true" ]] && load_cf_env
   read -ra HOSTS <<< "$DOMAINS"
   LOC_KEYS=(); LOC_PORTS=(); LOC_TYPES=()
   if [[ -f "$LOC_FILE" ]]; then
@@ -178,19 +193,9 @@ load_state() {
   fi
 }
 
-# Read the Cloudflare token from the env file (used by validate/reload without loading full state).
-load_cf_env() {
-  [[ -f "$CADDY_ENV" ]] || return 0
-  CF_API_TOKEN="$(sed -n 's/^CF_API_TOKEN=//p' "$CADDY_ENV" | head -n1)"
-  export CF_API_TOKEN
-}
-
 base_domain() { printf '%s' "${HOSTS[0]#\*.}"; }
+use_l4()      { [[ "$ENABLE_MIXED_L4" == "true" || "$ENABLE_REALITY" == "true" ]]; }
 
-# caddy-l4 fronts :443 when SOCKS/HTTP/Mixed and/or REALITY is enabled.
-use_l4() { [[ "$ENABLE_MIXED_L4" == "true" || "$ENABLE_REALITY" == "true" ]]; }
-
-# Exact (non-wildcard) names from the REALITY SNI list — these are the ones Xray's serverNames needs.
 reality_exact_names() {
   local n out=""
   for n in $REALITY_SNIS; do
@@ -199,7 +204,6 @@ reality_exact_names() {
   printf '%s' "$out"
 }
 
-# Check if a port is already assigned to another role in our config.
 # $1 = port, $2 = role to ignore (default|mixed|https|reality|loc:<key>)
 port_conflict() {
   local p="$1" ignore="${2:-}" i
@@ -246,9 +250,9 @@ ask_type() {
   {
     printf '    %s1)%s WebSocket (ws)\n' "$B" "$N"
     printf '    %s2)%s HTTPUpgrade\n' "$B" "$N"
-    printf '    %s3)%s gRPC            %s(h2c upstream)%s\n' "$B" "$N" "$D" "$N"
+    printf '    %s3)%s gRPC              %s(h2c upstream)%s\n' "$B" "$N" "$D" "$N"
     printf '    %s4)%s XHTTP / SplitHTTP %s(h2c upstream, no buffering)%s\n' "$B" "$N" "$D" "$N"
-    printf '    %s5)%s 3x-ui Panel / Subscription / other HTTP\n' "$B" "$N"
+    printf '    %s5)%s 3x-ui Panel / Subscription / Webhook / HTTP\n' "$B" "$N"
   } >&2
   while true; do
     c="$(ask "Transport type" "1")"
@@ -284,7 +288,7 @@ prompt_locations() {
   while true; do
     echo
     k="$(ask "Path or subdomain" "")"
-    if [[ -z "$k" ]]; then break; fi
+    [[ -z "$k" ]] && break
     k="$(normalize_key "$k")"
     if ! valid_key "$k"; then err "Invalid path/subdomain (host must end with .${base})."; continue; fi
     t="$(ask_type)"
@@ -333,7 +337,7 @@ ask_domains() {
     for host in "${HOSTS[@]}"; do
       if ! valid_host "$host"; then err "\"${host}\" is not a valid domain."; good=false; fi
     done
-    if [[ "$good" == "true" ]]; then break; fi
+    [[ "$good" == "true" ]] && break
   done
 
   if confirm "Enable Wildcard Certificate (*.${HOSTS[0]#\*.}) via Cloudflare DNS API?" "y"; then
@@ -351,8 +355,8 @@ ask_domains() {
         ok "Cloudflare API Token is active."
         break
       else
-        warn "Could not verify the token (wrong/expired, or an account-owned token, which this check cannot read)."
-        if confirm "Continue with this token anyway?" "n"; then break; fi
+        warn "Could not verify the token (wrong/expired, or an account-owned token)."
+        confirm "Continue with this token anyway?" "n" && break
       fi
     done
   else
@@ -371,13 +375,21 @@ ask_email() {
   done
 }
 
-# $1 = previous on/off value used for the default answer (defaults to the current setting)
+ask_caddy_https_port() {
+  local ans conflict
+  while true; do
+    ans="$(ask "Caddy internal HTTPS port (127.0.0.1 only)" "$CADDY_HTTPS_PORT")"
+    if ! valid_port "$ans"; then err "Invalid port."; continue; fi
+    if conflict="$(port_conflict "$ans" "https")"; then err "Port ${ans} conflicts with: ${conflict}."; continue; fi
+    CADDY_HTTPS_PORT="$ans"; break
+  done
+}
+
 configure_mixed() {
   local ans def="n" conflict prev="${1:-$ENABLE_MIXED_L4}"
   [[ "$prev" == "true" ]] && def="y"
-  info "Caddy (caddy-l4) can also accept SOCKS5 / HTTP / Mixed proxy clients on port 443, detected by protocol."
-  info "The website then moves to an internal loopback port. Note: SOCKS5/HTTP auth is NOT encrypted"
-  info "and the SOCKS5 handshake is easy for DPI to recognise — prefer REALITY / TLS routes."
+  info "Caddy (caddy-l4) can accept SOCKS5 / HTTP / Mixed proxy clients on port 443, detected by protocol."
+  info "Note: SOCKS5/HTTP auth is NOT encrypted and easy for DPI to spot — prefer REALITY / TLS routes."
   if confirm "Enable SOCKS5 / HTTP / Mixed on port 443?" "$def"; then
     ENABLE_MIXED_L4="true"
     while true; do
@@ -386,19 +398,13 @@ configure_mixed() {
       if conflict="$(port_conflict "$ans" "mixed")"; then err "Port ${ans} conflicts with: ${conflict}."; continue; fi
       MIXED_PORT="$ans"; break
     done
-    while true; do
-      ans="$(ask "Caddy internal HTTPS port (127.0.0.1 only)" "$CADDY_HTTPS_PORT")"
-      if ! valid_port "$ans"; then err "Invalid port."; continue; fi
-      if conflict="$(port_conflict "$ans" "https")"; then err "Port ${ans} conflicts with: ${conflict}."; continue; fi
-      CADDY_HTTPS_PORT="$ans"; break
-    done
+    ask_caddy_https_port
   else
     ENABLE_MIXED_L4="false"
   fi
   NEED_RESTART="true"
 }
 
-# $1 = previous on/off value used for the default answer (defaults to the current setting)
 configure_reality() {
   local ans def="n" pp_def="n" s base good conflict suffix apex need_exp out="" prev="${1:-$ENABLE_REALITY}"
   local -a list=()
@@ -406,9 +412,8 @@ configure_reality() {
   [[ "$prev" == "true" ]] && def="y"
   [[ "$REALITY_PROXY_PROTO" == "true" ]] && pp_def="y"
   info "REALITY (VLESS + Vision) on port 443: connections whose SNI matches your chosen site(s) go to a REALITY inbound."
-  info "Everything else (your website, WS routes, custom SNI) keeps working as now."
-  info "Pick a real, popular HTTPS site (TLS 1.3 + h2) as SNI/dest — NOT your own domain."
-  info "Type just the site (e.g. www.example.com): all its subdomains are routed to REALITY automatically."
+  info "Pick a popular HTTPS site (TLS 1.3 + h2) as SNI/dest — NOT your own domain."
+  info "Type just the site (e.g. www.example.com): all its subdomains are included automatically."
   if confirm "Enable REALITY on port 443?" "$def"; then
     ENABLE_REALITY="true"
     while true; do
@@ -417,12 +422,15 @@ configure_reality() {
       if conflict="$(port_conflict "$ans" "reality")"; then err "Port ${ans} conflicts with: ${conflict}."; continue; fi
       REALITY_PORT="$ans"; break
     done
+    # Ensure internal HTTPS loopback port is checked even when Mixed L4 is disabled
+    if [[ "$ENABLE_MIXED_L4" != "true" ]] || port_conflict "$CADDY_HTTPS_PORT" "https" >/dev/null; then
+      ask_caddy_https_port
+    fi
     while true; do
       ans="$(ask "REALITY SNI / dest site(s), space separated (e.g. www.example.com)" "$REALITY_SNIS")"
       ans="${ans//,/ }"; ans="${ans,,}"
       read -ra list <<< "$ans"
 
-      # Typed an exact site (e.g. www.microsoft.com)? Automatically cover all its subdomains too.
       need_exp=false
       for s in "${list[@]}"; do
         [[ "$s" == \*.* ]] && continue
@@ -435,7 +443,7 @@ configure_reality() {
           apex="${s#www.}"
           list+=("*.${apex}" "$apex")
         done
-        info "All subdomains are included automatically (*.name + the bare name)."
+        info "All subdomains are included automatically (*.name + bare name)."
       fi
 
       good=true
@@ -459,7 +467,7 @@ configure_reality() {
         break
       fi
     done
-    info "If you answer yes below, enable 'Proxy Protocol' (sockopt acceptProxyProtocol) on that inbound in 3x-ui, otherwise it will not connect."
+    info "If you answer yes below, enable 'Proxy Protocol' (acceptProxyProtocol) on that inbound in 3x-ui."
     if confirm "Send PROXY protocol (real client IP) to the REALITY inbound?" "$pp_def"; then
       REALITY_PROXY_PROTO="true"
     else
@@ -474,8 +482,6 @@ configure_reality() {
 gather_full() {
   local ans conflict keep_mixed keep_reality
 
-  # Start from a clean slate so ports of the OLD setup never raise false conflicts.
-  # (Previous on/off answers are still offered as the defaults below.)
   keep_mixed="$ENABLE_MIXED_L4"; keep_reality="$ENABLE_REALITY"
   ENABLE_MIXED_L4="false"; ENABLE_REALITY="false"
   LOC_KEYS=(); LOC_PORTS=(); LOC_TYPES=()
@@ -508,7 +514,12 @@ gather_full() {
   step "4/4  Camouflage Website"
   if confirm "Enable the camouflage website for normal browsers?" "$([[ "$ENABLE_FALLBACK" == "true" ]] && echo y || echo n)"; then
     ENABLE_FALLBACK="true"
-    FALLBACK_DIR="$(ask "Directory to serve it from" "$FALLBACK_DIR")"
+    while true; do
+      ans="$(ask "Directory to serve it from" "$FALLBACK_DIR")"
+      ans="${ans%/}"
+      if valid_fallback_dir "$ans"; then FALLBACK_DIR="$ans"; break; fi
+      err "Use a dedicated path like /var/www/fallback (no spaces or system root dirs)."
+    done
   else
     ENABLE_FALLBACK="false"
   fi
@@ -518,7 +529,6 @@ gather_full() {
 require_root() { [[ "$(id -u)" -eq 0 ]] || die "Run as root:  sudo bash caddy.sh"; }
 require_apt()  { command -v apt-get >/dev/null 2>&1 || die "This script supports Debian/Ubuntu (apt) only."; }
 
-# Only one interactive instance at a time (two runs would overwrite each other's config).
 acquire_lock() {
   command -v flock >/dev/null 2>&1 || return 0
   exec 9>"$LOCK_FILE"
@@ -552,12 +562,20 @@ free_ports() {
     printf '%s\n' "$busy" | sed 's/^/      /' >&2
     die "Move that inbound in 3x-ui to Listen 127.0.0.1 + a local port (Security: none), restart x-ui, then re-run."
   fi
+  if use_l4; then
+    busy="$(ss -H -ltnp "( sport = :${CADDY_HTTPS_PORT} )" 2>/dev/null | grep -v '"caddy"' || true)"
+    if [[ -n "$busy" ]]; then
+      err "Internal HTTPS port ${CADDY_HTTPS_PORT} is already in use by another program:"
+      printf '%s\n' "$busy" | sed 's/^/      /' >&2
+      die "Free port ${CADDY_HTTPS_PORT} or pick another internal HTTPS port."
+    fi
+  fi
 }
 
 needed_plugins() {
   local out=""
-  if [[ "$USE_WILDCARD" == "true" ]]; then out+=" github.com/caddy-dns/cloudflare"; fi
-  if use_l4; then out+=" github.com/mholt/caddy-l4"; fi
+  [[ "$USE_WILDCARD" == "true" ]] && out+=" github.com/caddy-dns/cloudflare"
+  use_l4 && out+=" github.com/mholt/caddy-l4"
   printf '%s' "$out"
 }
 
@@ -567,6 +585,17 @@ binary_has_plugins() {
   [[ "$USE_WILDCARD" != "true" ]] || grep -q 'dns.providers.cloudflare' <<< "$mods" || return 1
   ! use_l4 || grep -q 'layer4' <<< "$mods" || return 1
   return 0
+}
+
+install_custom_binary() {
+  local bin="$1"
+  systemctl stop caddy 2>/dev/null || true
+  if [[ -z "$(dpkg-divert --list /usr/bin/caddy 2>/dev/null)" ]]; then
+    dpkg-divert --divert /usr/bin/caddy.default --rename /usr/bin/caddy >/dev/null
+  fi
+  install -m 755 "$bin" /usr/bin/caddy.custom
+  update-alternatives --install /usr/bin/caddy caddy /usr/bin/caddy.custom 50 >/dev/null
+  update-alternatives --set caddy /usr/bin/caddy.custom >/dev/null
 }
 
 fetch_custom_caddy() {
@@ -591,17 +620,6 @@ fetch_custom_caddy() {
   return 1
 }
 
-install_custom_binary() {
-  local bin="$1"
-  systemctl stop caddy 2>/dev/null || true
-  if [[ -z "$(dpkg-divert --list /usr/bin/caddy 2>/dev/null)" ]]; then
-    dpkg-divert --divert /usr/bin/caddy.default --rename /usr/bin/caddy >/dev/null
-  fi
-  install -m 755 "$bin" /usr/bin/caddy.custom
-  update-alternatives --install /usr/bin/caddy caddy /usr/bin/caddy.custom 50 >/dev/null
-  update-alternatives --set caddy /usr/bin/caddy.custom >/dev/null
-}
-
 ensure_go() {
   local arch gover
   case "$(uname -m)" in
@@ -618,14 +636,30 @@ ensure_go() {
   export PATH="/usr/local/go/bin:${PATH}"
 }
 
+cleanup_build() {
+  if [[ -n "$_BUILD_TMP_SWAP" && -f "$_BUILD_TMP_SWAP" ]]; then
+    swapoff "$_BUILD_TMP_SWAP" 2>/dev/null || true
+    rm -f "$_BUILD_TMP_SWAP"
+    _BUILD_TMP_SWAP=""
+    info "Temporary swapfile removed."
+  fi
+  if [[ -n "$_BUILD_TMP_DIR" && -d "$_BUILD_TMP_DIR" ]]; then
+    rm -rf "$_BUILD_TMP_DIR"
+    _BUILD_TMP_DIR=""
+  fi
+  return 0
+}
+
 build_with_xcaddy() {
-  local tmp_bin="" tmp_swap="" p total_mb
+  local p total_mb
   local -a args=()
   for p in $(needed_plugins); do args+=(--with "$p"); done
   (( ${#args[@]} > 0 )) || return 0
 
-  # Leftover from an interrupted earlier build.
   if [[ -f "$BUILD_SWAP" ]]; then swapoff "$BUILD_SWAP" 2>/dev/null || true; rm -f "$BUILD_SWAP"; fi
+
+  trap 'cleanup_build' EXIT
+  trap 'cleanup_build; exit 130' INT TERM
 
   total_mb="$(free -m | awk '/^(Mem|Swap):/{sum+=$2} END{print sum+0}')"
   if (( total_mb < 1500 )); then
@@ -633,7 +667,7 @@ build_with_xcaddy() {
     if confirm "Create a temporary 1 GB swapfile during the build?" "y"; then
       if { fallocate -l 1G "$BUILD_SWAP" 2>/dev/null || dd if=/dev/zero of="$BUILD_SWAP" bs=1M count=1024 status=none; } \
          && chmod 600 "$BUILD_SWAP" && mkswap "$BUILD_SWAP" >/dev/null 2>&1 && swapon "$BUILD_SWAP" 2>/dev/null; then
-        tmp_swap="$BUILD_SWAP"
+        _BUILD_TMP_SWAP="$BUILD_SWAP"
         ok "Temporary 1 GB swap enabled."
       else
         warn "Could not enable a temporary swapfile — continuing without it."
@@ -643,39 +677,24 @@ build_with_xcaddy() {
     fi
   fi
 
-  cleanup_build() {
-    if [[ -n "$tmp_swap" && -f "$tmp_swap" ]]; then
-      swapoff "$tmp_swap" 2>/dev/null || true
-      rm -f "$tmp_swap"
-      info "Temporary swapfile removed."
-    fi
-    if [[ -n "$tmp_bin" && -d "$tmp_bin" ]]; then rm -rf "$tmp_bin"; fi
-    return 0
-  }
-  trap 'cleanup_build; exit 130' INT TERM
-
   warn "Building Caddy with xcaddy — this takes a few minutes…"
   ensure_go
   export HOME="${HOME:-/root}" GOPATH="${GOPATH:-/root/go}"
-  if ! go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest; then
-    cleanup_build; trap - INT TERM; die "Could not install xcaddy."
-  fi
-  tmp_bin="$(mktemp -d)"
-  if ! ( cd "$tmp_bin" && "$(go env GOPATH)/bin/xcaddy" build "${args[@]}" ); then
-    cleanup_build; trap - INT TERM; die "xcaddy build failed."
-  fi
-  if ! binary_has_plugins "${tmp_bin}/caddy"; then
-    cleanup_build; trap - INT TERM; die "xcaddy built a binary without the required plugins."
-  fi
-  install_custom_binary "${tmp_bin}/caddy"
+  go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest || die "Could not install xcaddy."
+  _BUILD_TMP_DIR="$(mktemp -d)"
+  ( cd "$_BUILD_TMP_DIR" && "$(go env GOPATH)/bin/xcaddy" build "${args[@]}" ) || die "xcaddy build failed."
+  binary_has_plugins "${_BUILD_TMP_DIR}/caddy" || die "xcaddy built a binary without the required plugins."
+
+  install_custom_binary "${_BUILD_TMP_DIR}/caddy"
   cleanup_build
-  trap - INT TERM
+  trap - EXIT INT TERM
 
   info "Cleaning Go build & module caches to free disk space…"
   go clean -cache -modcache 2>/dev/null || true
 }
 
 install_caddy() {
+  local force="${1:-false}"
   export DEBIAN_FRONTEND=noninteractive
   if ! command -v caddy >/dev/null 2>&1; then
     info "Installing official Caddy package & systemd service…"
@@ -690,13 +709,24 @@ install_caddy() {
     apt-get -o DPkg::Lock::Timeout=120 install -y -qq caddy >/dev/null
   fi
 
-  local need_build=false
-  if [[ "$USE_WILDCARD" == "true" ]] && ! caddy list-modules 2>/dev/null | grep -q 'dns.providers.cloudflare'; then need_build=true; fi
-  if use_l4 && ! caddy list-modules 2>/dev/null | grep -q 'layer4'; then need_build=true; fi
+  local plugins need_build=false
+  plugins="$(needed_plugins | xargs)"
+  if [[ "$force" == "true" && -n "$plugins" ]]; then
+    need_build=true
+  elif [[ "$force" == "true" ]]; then
+    info "Upgrading official Caddy package via apt…"
+    apt-get -o DPkg::Lock::Timeout=120 update -qq
+    apt-get -o DPkg::Lock::Timeout=120 install -y -qq --only-upgrade caddy >/dev/null
+  else
+    [[ "$USE_WILDCARD" == "true" ]] && ! caddy list-modules 2>/dev/null | grep -q 'dns.providers.cloudflare' && need_build=true
+    use_l4 && ! caddy list-modules 2>/dev/null | grep -q 'layer4' && need_build=true
+  fi
+
   if [[ "$need_build" == "true" ]]; then
-    info "Getting Caddy with required plugins ($(needed_plugins | xargs))…"
+    info "Getting Caddy with required plugins (${plugins})…"
     if ! fetch_custom_caddy; then build_with_xcaddy; fi
-    ok "Caddy ready with required modules."
+    NEED_RESTART="true"
+    ok "Caddy ready with required modules ($(caddy version | awk '{print $1}'))."
   else
     ok "Caddy binary ready ($(caddy version | awk '{print $1}'))."
   fi
@@ -706,7 +736,7 @@ check_dns() {
   local host srv_ip dns_ip mismatch=false
   srv_ip="$(curl -4fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)"
   for host in "${HOSTS[@]}"; do
-    if [[ "$host" == \*.* ]]; then continue; fi
+    [[ "$host" == \*.* ]] && continue
     dns_ip="$(getent ahostsv4 "$host" 2>/dev/null | awk 'NR==1{print $1}' || true)"
     if [[ -z "$dns_ip" ]]; then
       warn "${host} has no A record yet."; mismatch=true
@@ -728,24 +758,31 @@ open_firewall() {
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
     ufw allow 80/tcp  >/dev/null
     ufw allow 443/tcp >/dev/null
-    if ! use_l4; then ufw allow 443/udp >/dev/null; fi
+    use_l4 || ufw allow 443/udp >/dev/null
     ok "ufw: opened 80/tcp, 443/tcp$(use_l4 || echo ", 443/udp")."
   fi
 }
 
 setup_caddy_env() {
-  [[ "$USE_WILDCARD" == "true" ]] || return 0
-  local new="CF_API_TOKEN=${CF_API_TOKEN}"
   local dir="/etc/systemd/system/caddy.service.d"
   local unit="${dir}/10-env.conf"
   local want=$'[Service]\nEnvironmentFile=-/etc/caddy/caddy.env'
+
+  if [[ "$USE_WILDCARD" != "true" ]]; then
+    if [[ -f "$CADDY_ENV" ]]; then
+      rm -f "$CADDY_ENV"
+      NEED_RESTART="true"
+    fi
+    return 0
+  fi
+
+  local new="CF_API_TOKEN=${CF_API_TOKEN}"
   mkdir -p /etc/caddy "$dir"
   if [[ ! -f "$CADDY_ENV" || "$(cat "$CADDY_ENV")" != "$new" ]]; then
     ( umask 077; printf '%s\n' "$new" > "$CADDY_ENV" )
     chmod 600 "$CADDY_ENV"
     NEED_RESTART="true"
   fi
-  # The leading "-" makes systemd tolerate a missing env file instead of refusing to start Caddy.
   if [[ ! -f "$unit" || "$(cat "$unit")" != "$want" ]]; then
     printf '%s\n' "$want" > "$unit"
     systemctl daemon-reload
@@ -773,6 +810,7 @@ UNIT
 
 setup_fallback() {
   [[ "$ENABLE_FALLBACK" == "true" ]] || return 0
+  valid_fallback_dir "$FALLBACK_DIR" || die "Refusing unsafe FALLBACK_DIR: ${FALLBACK_DIR}"
   mkdir -p "$FALLBACK_DIR"
   if [[ -s "${FALLBACK_DIR}/index.html" ]]; then
     info "Camouflage site already present in ${FALLBACK_DIR}."
@@ -799,12 +837,12 @@ site_hosts() {
   local -a out=("${HOSTS[@]}")
   if [[ "$USE_WILDCARD" != "true" ]]; then
     for k in "${LOC_KEYS[@]}"; do
-      if [[ "$k" == /* ]]; then continue; fi
+      [[ "$k" == /* ]] && continue
       seen=false
       for h in "${out[@]}"; do
-        if [[ "$h" == "$k" ]]; then seen=true; fi
+        [[ "$h" == "$k" ]] && seen=true
       done
-      if [[ "$seen" == "false" ]]; then out+=("$k"); fi
+      [[ "$seen" == "false" ]] && out+=("$k")
     done
   fi
   printf '%s\n' "${out[@]}"
@@ -812,7 +850,7 @@ site_hosts() {
 
 emit_proxy() {   # $1 upstream · $2 flush(true|false)
   echo "        reverse_proxy $1 {"
-  if [[ "$2" == "true" ]]; then echo "            flush_interval -1"; fi
+  [[ "$2" == "true" ]] && echo "            flush_interval -1"
   echo "            header_up X-Real-IP {remote_host}"
   echo "        }"
 }
@@ -820,26 +858,37 @@ emit_proxy() {   # $1 upstream · $2 flush(true|false)
 emit_fallback() {
   echo "        header X-Content-Type-Options \"nosniff\""
   echo "        header Referrer-Policy \"no-referrer\""
-  echo "        root * ${FALLBACK_DIR}"
+  echo "        root * \"${FALLBACK_DIR}\""
   echo "        rewrite * /index.html"
   echo "        file_server"
 }
 
 render_caddyfile() {
-  local h https="" http="" i key port type upstream flush
-  local -a sites=()
+  local h https="" http="" i r_idx=0 key port type upstream flush
+  local -a sites=() host_idxs=() path_idxs=()
   mapfile -t sites < <(site_hosts)
   for h in "${sites[@]}"; do
     https+="${https:+, }${h}"
     http+="${http:+, }http://${h}"
   done
 
-  printf '# Generated by caddy.sh v%s on %s\n' "$VERSION" "$(date '+%F %T')"
-  printf '# Manual edits are overwritten — re-run the script to change settings.\n\n'
+  # Order routes deterministically: subdomains first, then paths longest-to-shortest
+  for i in "${!LOC_KEYS[@]}"; do
+    if [[ "${LOC_KEYS[$i]}" == /* ]]; then path_idxs+=("$i"); else host_idxs+=("$i"); fi
+  done
+  if (( ${#path_idxs[@]} > 1 )); then
+    mapfile -t path_idxs < <(
+      for i in "${path_idxs[@]}"; do
+        printf '%d\t%d\n' "${#LOC_KEYS[$i]}" "$i"
+      done | sort -rn -k1,1 | cut -f2
+    )
+  fi
 
-  # Caddy logs go to journald (stderr). No access log is enabled, so client traffic is not stored.
+  printf '# Generated by caddy.sh v%s on %s\n' "$VERSION" "$(date '+%F %T')"
+  printf '# Put custom external routes in %s/*.caddy so they are never overwritten.\n\n' "$CUSTOM_DIR"
+
   echo "{"
-  if [[ -n "$EMAIL" ]]; then echo "    email ${EMAIL}"; fi
+  [[ -n "$EMAIL" ]] && echo "    email ${EMAIL}"
   echo "    default_sni $(base_domain)"
   echo "    fallback_sni $(base_domain)"
   if [[ "$PLAIN_HTTP" == "true" ]] || use_l4; then echo "    auto_https disable_redirects"; fi
@@ -897,23 +946,27 @@ render_caddyfile() {
   echo "    header -Server"
   echo
 
-  for i in "${!LOC_KEYS[@]}"; do
+  for i in "${host_idxs[@]}" "${path_idxs[@]}"; do
     key="${LOC_KEYS[$i]}"; port="${LOC_PORTS[$i]}"; type="${LOC_TYPES[$i]}"
     case "$type" in
-      grpc|xhttp)      upstream="h2c://127.0.0.1:${port}"; flush="true" ;;
-      ws|httpupgrade)  upstream="127.0.0.1:${port}";       flush="true" ;;
-      *)               upstream="127.0.0.1:${port}";       flush="false" ;;
+      grpc|xhttp)     upstream="h2c://127.0.0.1:${port}"; flush="true" ;;
+      ws|httpupgrade) upstream="127.0.0.1:${port}";       flush="true" ;;
+      *)              upstream="127.0.0.1:${port}";       flush="false" ;;
     esac
     if [[ "$key" == /* ]]; then
-      echo "    @r${i} path ${key} ${key}/*"
+      echo "    @r${r_idx} path ${key} ${key}/*"
     else
-      echo "    @r${i} host ${key}"
+      echo "    @r${r_idx} host ${key}"
     fi
-    echo "    handle @r${i} {"
+    echo "    handle @r${r_idx} {"
     emit_proxy "$upstream" "$flush"
     echo "    }"
     echo
+    r_idx=$((r_idx + 1))
   done
+
+  echo "    import ${CUSTOM_DIR}/*.caddy"
+  echo
 
   if [[ "$ENABLE_FALLBACK" == "true" && -n "$DEFAULT_PORT" ]]; then
     echo "    @browser {"
@@ -944,7 +997,7 @@ render_caddyfile() {
   echo
 
   echo "${https} {"
-  if use_l4; then echo "    bind 127.0.0.1"; fi
+  use_l4 && echo "    bind 127.0.0.1"
   if [[ "$USE_WILDCARD" == "true" ]]; then
     echo "    tls {"
     echo "        dns cloudflare {env.CF_API_TOKEN}"
@@ -973,14 +1026,13 @@ render_caddyfile() {
     echo "}"
   elif use_l4; then
     echo
-    echo "# https_port is internal, so redirects are written by hand and point to 443"
+    echo "# https_port is internal, so redirects point to 443 explicitly"
     echo "${http} {"
     echo "    redir https://{host}{uri} permanent"
     echo "}"
   fi
 }
 
-# Keep the 10 newest of each backup kind.
 prune_backups() {
   local pat
   for pat in 'Caddyfile.*.bak' 'config.*.env.bak' 'locations.*.tsv.bak'; do
@@ -990,12 +1042,15 @@ prune_backups() {
 }
 
 apply_config() {
-  local tmp backup=""
+  local tmp ts backup="" env_bak=""
+  ts="$(date +%Y%m%d-%H%M%S)"
+  install -d -m 755 /etc/caddy "$CUSTOM_DIR"
+
   tmp="$(mktemp)"
   render_caddyfile > "$tmp"
   caddy fmt --overwrite "$tmp" >/dev/null 2>&1 || true
 
-  if [[ "$USE_WILDCARD" == "true" ]]; then export CF_API_TOKEN; fi
+  [[ "$USE_WILDCARD" == "true" ]] && export CF_API_TOKEN
   if ! caddy validate --config "$tmp" --adapter caddyfile >/dev/null 2>"${tmp}.err"; then
     err "Caddy rejected the generated config:"
     sed 's/^/      /' "${tmp}.err" >&2
@@ -1003,20 +1058,23 @@ apply_config() {
     return 1
   fi
 
-  mkdir -p /etc/caddy "$BACKUP_DIR"
-  chmod 700 "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
   if [[ -f "$CADDYFILE" ]]; then
-    # Snapshot the Caddyfile together with the settings that produced it,
-    # so a restore brings back a consistent setup.
-    backup="${BACKUP_DIR}/Caddyfile.${TS}.bak"
+    backup="${BACKUP_DIR}/Caddyfile.${ts}.bak"
     cp "$CADDYFILE" "$backup"
     if [[ -f "$CONF_FILE" ]]; then
-      cp "$CONF_FILE" "${BACKUP_DIR}/config.${TS}.env.bak"; chmod 600 "${BACKUP_DIR}/config.${TS}.env.bak"
+      cp "$CONF_FILE" "${BACKUP_DIR}/config.${ts}.env.bak"; chmod 600 "${BACKUP_DIR}/config.${ts}.env.bak"
     fi
     if [[ -f "$LOC_FILE" ]]; then
-      cp "$LOC_FILE" "${BACKUP_DIR}/locations.${TS}.tsv.bak"; chmod 600 "${BACKUP_DIR}/locations.${TS}.tsv.bak"
+      cp "$LOC_FILE" "${BACKUP_DIR}/locations.${ts}.tsv.bak"; chmod 600 "${BACKUP_DIR}/locations.${ts}.tsv.bak"
     fi
   fi
+  if [[ -f "$CADDY_ENV" ]]; then
+    env_bak="$(mktemp)"
+    chmod 600 "$env_bak"
+    cp "$CADDY_ENV" "$env_bak"
+  fi
+
   install -m 600 "$tmp" "$CADDYFILE"
   chown caddy:caddy "$CADDYFILE" 2>/dev/null || true
   rm -f "$tmp" "${tmp}.err"
@@ -1025,25 +1083,31 @@ apply_config() {
   systemctl enable caddy >/dev/null 2>&1 || true
   if systemctl is-active --quiet caddy; then
     if [[ "$NEED_RESTART" == "true" ]]; then
-      systemctl restart caddy || { rollback "$backup"; return 1; }
+      systemctl restart caddy || { rollback "$backup" "$env_bak"; rm -f "$env_bak"; return 1; }
     else
-      systemctl reload caddy || systemctl restart caddy || { rollback "$backup"; return 1; }
+      systemctl reload caddy || systemctl restart caddy || { rollback "$backup" "$env_bak"; rm -f "$env_bak"; return 1; }
     fi
   else
-    systemctl start caddy || { rollback "$backup"; return 1; }
+    systemctl start caddy || { rollback "$backup" "$env_bak"; rm -f "$env_bak"; return 1; }
   fi
+  rm -f "$env_bak"
   NEED_RESTART="false"
   ok "Caddy configuration applied."
   prune_backups
 }
 
 rollback() {
+  local bak_cf="${1:-}" bak_env="${2:-}"
   err "Caddy failed to load the new config — rolling back."
-  if [[ -n "${1:-}" && -f "$1" ]]; then
-    cp "$1" "$CADDYFILE"
-    systemctl restart caddy >/dev/null 2>&1 || true
-    warn "Previous config restored."
+  if [[ -n "$bak_cf" && -f "$bak_cf" ]]; then
+    install -m 600 "$bak_cf" "$CADDYFILE"
+    chown caddy:caddy "$CADDYFILE" 2>/dev/null || true
   fi
+  if [[ -n "$bak_env" && -f "$bak_env" ]]; then
+    install -m 600 "$bak_env" "$CADDY_ENV"
+  fi
+  systemctl restart caddy >/dev/null 2>&1 || true
+  warn "Previous config restored."
   journalctl -u caddy -n 10 --no-pager 2>/dev/null | sed 's/^/      /' >&2 || true
 }
 
@@ -1052,13 +1116,13 @@ verify_https() {
   host="$(base_domain)"
   info "Waiting for the certificate for ${host} (up to ~60s)…"
   while (( tries < 12 )); do
-    if curl -sS -o /dev/null --max-time 8 "https://${host}/" 2>/dev/null; then
+    if curl -sS -o /dev/null --max-time 8 --resolve "${host}:443:127.0.0.1" "https://${host}/" 2>/dev/null; then
       ok "HTTPS is live → https://${host}"
       return 0
     fi
     tries=$((tries + 1)); sleep 5
   done
-  warn "Could not confirm HTTPS yet. Usually DNS or ports 80/443 are not reachable."
+  warn "Could not confirm HTTPS yet. Usually DNS, Cloudflare token, or ports 80/443 are not reachable."
   info "Recent Caddy log:"
   journalctl -u caddy -n 15 --no-pager 2>/dev/null | sed 's/^/      /' || true
 }
@@ -1088,7 +1152,7 @@ ssl_expiry() {
 }
 
 show_routes() {
-  local live="${1:-}" i badge=""
+  local live="${1:-}" i badge="" custom_cnt=0
   if [[ "$PLAIN_HTTP" == "true" ]]; then
     printf '\n  %sPort 80 :%s same routes over plain HTTP (catch-all, no TLS)\n' "$B" "$N"
   else
@@ -1097,25 +1161,31 @@ show_routes() {
   if use_l4; then
     printf '  %sPort 443:%s Caddy Layer 4 (by protocol / SNI)\n' "$B" "$N"
     if [[ "$ENABLE_MIXED_L4" == "true" ]]; then
-      if [[ "$live" == "live" ]]; then badge="$(port_badge "$MIXED_PORT")"; fi
+      [[ "$live" == "live" ]] && badge="$(port_badge "$MIXED_PORT")"
       printf '    %-28s → 127.0.0.1:%-5s%s %s(Mixed/SOCKS/HTTP)%s\n' "SOCKS5 / HTTP proxy" "$MIXED_PORT" "$badge" "$D" "$N"
     fi
     if [[ "$ENABLE_REALITY" == "true" ]]; then
-      if [[ "$live" == "live" ]]; then badge="$(port_badge "$REALITY_PORT")"; fi
+      [[ "$live" == "live" ]] && badge="$(port_badge "$REALITY_PORT")"
       printf '    %-28s → 127.0.0.1:%-5s%s %s(REALITY%s)%s\n' "SNI: ${REALITY_SNIS}" "$REALITY_PORT" "$badge" "$D" "$([[ "$REALITY_PROXY_PROTO" == "true" ]] && echo ", PROXY v2")" "$N"
     fi
-    if [[ "$live" == "live" ]]; then badge="$(port_badge "$CADDY_HTTPS_PORT")"; fi
+    [[ "$live" == "live" ]] && badge="$(port_badge "$CADDY_HTTPS_PORT")"
     printf '    %-28s → 127.0.0.1:%-5s%s %s(Caddy HTTPS, %s)%s\n' "TLS / website / routes" "$CADDY_HTTPS_PORT" "$badge" "$D" "$([[ "$USE_WILDCARD" == "true" ]] && echo "wildcard" || echo "per-host")" "$N"
   else
     printf '  %sPort 443:%s Caddy (TLS %s)\n' "$B" "$N" "$([[ "$USE_WILDCARD" == "true" ]] && echo "wildcard" || echo "per-host")"
   fi
   printf '    %-28s → %s\n' "any other SNI / Host" "served with the $(base_domain) certificate"
   for i in "${!LOC_KEYS[@]}"; do
-    if [[ "$live" == "live" ]]; then badge="$(port_badge "${LOC_PORTS[$i]}")"; fi
+    [[ "$live" == "live" ]] && badge="$(port_badge "${LOC_PORTS[$i]}")"
     printf '    %-28s → [%-11s] 127.0.0.1:%-5s%s\n' "${LOC_KEYS[$i]}" "${LOC_TYPES[$i]}" "${LOC_PORTS[$i]}" "$badge"
   done
+  if [[ -d "$CUSTOM_DIR" ]]; then
+    custom_cnt="$(find "$CUSTOM_DIR" -maxdepth 1 -name '*.caddy' -type f 2>/dev/null | wc -l)"
+    if (( custom_cnt > 0 )); then
+      printf '    %-28s → %d preserved snippet(s) %s(%s)%s\n' "custom.d/*.caddy" "$custom_cnt" "$D" "$CUSTOM_DIR" "$N"
+    fi
+  fi
   if [[ -n "$DEFAULT_PORT" ]]; then
-    if [[ "$live" == "live" ]]; then badge="$(port_badge "$DEFAULT_PORT")"; fi
+    [[ "$live" == "live" ]] && badge="$(port_badge "$DEFAULT_PORT")"
     printf '    %-28s → [ws/upgrade ] 127.0.0.1:%-5s%s  %s(Upgrade requests)%s\n' "/" "$DEFAULT_PORT" "$badge" "$D" "$N"
   fi
   if [[ "$ENABLE_FALLBACK" == "true" ]]; then
@@ -1127,29 +1197,24 @@ show_routes() {
 }
 
 show_xui_hint() {
-  local REALITY_EXACT=""
-  [[ "$ENABLE_REALITY" == "true" ]] && REALITY_EXACT="$(reality_exact_names)"
+  local reality_exact=""
+  [[ "$ENABLE_REALITY" == "true" ]] && reality_exact="$(reality_exact_names)"
   printf '\n  %s3x-ui reminders:%s\n' "$B" "$N"
-  printf '    Inbounds : Listen 127.0.0.1 · Security none · transport = route type\n'
-  printf '    Clients  : TLS on · port 443 · address = your domain · path as listed\n'
-  printf '    Real IP  : Caddy sends X-Forwarded-For + X-Real-IP; if your 3x-ui has sockopt trustedXForwardedFor, add X-Forwarded-For\n'
-  printf '    Custom SNI: any SNI works (cert is for %s, so enable allowInsecure / pin the cert)\n' "$(base_domain)"
+  printf '    Inbounds  : Listen 127.0.0.1 · Security none · transport = route type\n'
+  printf '    Clients   : TLS on · port 443 · address = your domain · path as listed\n'
+  printf '    Real IP   : Caddy sends X-Forwarded-For + X-Real-IP\n'
+  printf '    Custom SNI: any SNI works (cert is for %s, so enable allowInsecure / pin cert)\n' "$(base_domain)"
   if [[ "$ENABLE_REALITY" == "true" ]]; then
-    printf '    REALITY  : inbound Listen 127.0.0.1 · port %s · TCP (RAW) · Security reality · dest = <SNI>:443 · serverNames = %s\n' "$REALITY_PORT" "${REALITY_EXACT:-<the exact names you will use>}"
+    printf '    REALITY   : Listen 127.0.0.1 · port %s · TCP (RAW) · Security reality · dest = <SNI>:443 · serverNames = %s\n' "$REALITY_PORT" "${reality_exact:-<exact names>}"
     if [[ "$REALITY_SNIS" == *"*."* ]]; then
-      printf '               Xray does NOT support wildcards in serverNames: add every exact name you use (e.g. www.x.com, beta.x.com)\n'
-      printf '               in the inbound SNI field. Caddy already sends all of: %s\n' "$REALITY_SNIS"
+      printf '                Xray does NOT support wildcards in serverNames — list exact names in 3x-ui; Caddy routes: %s\n' "$REALITY_SNIS"
     fi
-    printf '               flow xtls-rprx-vision · client: port 443, address = your domain or server IP, sni = one of the SNIs, fp chrome, publicKey + shortId\n'
-    if [[ "$REALITY_PROXY_PROTO" == "true" ]]; then
-      printf '               enable Proxy Protocol (sockopt acceptProxyProtocol) on that inbound\n'
-    fi
+    printf '                flow xtls-rprx-vision · client: port 443, fp chrome, publicKey + shortId\n'
+    [[ "$REALITY_PROXY_PROTO" == "true" ]] && printf '                enable Proxy Protocol (acceptProxyProtocol) on that inbound\n'
   fi
-  if [[ "$ENABLE_MIXED_L4" == "true" ]]; then
-    printf '    Mixed    : inbound Listen 127.0.0.1, port %s (SOCKS+HTTP), set user/password; clients use server:443\n' "$MIXED_PORT"
-  fi
-  printf '    gRPC     : serviceName = path without the leading "/"\n'
-  printf '    Panel/Sub: panel without its own cert; its URI path must equal the route path\n'
+  [[ "$ENABLE_MIXED_L4" == "true" ]] && printf '    Mixed     : Listen 127.0.0.1, port %s (SOCKS+HTTP), set user/password; clients use server:443\n' "$MIXED_PORT"
+  printf '    gRPC      : serviceName = path without the leading "/"\n'
+  printf '    Custom    : drop extra bot/webhook snippets into %s/*.caddy (safe from overwrites)\n' "$CUSTOM_DIR"
 }
 
 summary() {
@@ -1192,6 +1257,7 @@ restore_backup() {
   stamp="$(basename "$chosen" .bak)"; stamp="${stamp#Caddyfile.}"
 
   load_cf_env
+  install -d -m 755 "$CUSTOM_DIR"
   errfile="$(mktemp)"
   if ! caddy validate --config "$chosen" --adapter caddyfile >/dev/null 2>"$errfile"; then
     err "Backup failed validation:"
@@ -1201,10 +1267,9 @@ restore_backup() {
   fi
   rm -f "$errfile"
 
-  cp "$chosen" "$CADDYFILE"
+  install -m 600 "$chosen" "$CADDYFILE"
   chown caddy:caddy "$CADDYFILE" 2>/dev/null || true
 
-  # Bring back the matching settings so the next menu action does not silently undo the restore.
   if [[ -f "${BACKUP_DIR}/config.${stamp}.env.bak" && -f "${BACKUP_DIR}/locations.${stamp}.tsv.bak" ]]; then
     cp "${BACKUP_DIR}/config.${stamp}.env.bak" "$CONF_FILE"; chmod 600 "$CONF_FILE"
     cp "${BACKUP_DIR}/locations.${stamp}.tsv.bak" "$LOC_FILE"; chmod 600 "$LOC_FILE"
@@ -1212,8 +1277,7 @@ restore_backup() {
     setup_caddy_env
     ok "Settings restored together with the Caddyfile."
   else
-    warn "This backup has no matching settings snapshot: the Caddyfile is restored,"
-    warn "but the next 'Add route / REALITY / reconfigure' will regenerate it from the current settings."
+    warn "This backup has no matching settings snapshot — next menu apply will regenerate from current settings."
   fi
 
   if systemctl restart caddy; then
@@ -1225,12 +1289,23 @@ restore_backup() {
   fi
 }
 
+upgrade_caddy_binary() {
+  step "Upgrade Caddy Binary"
+  ensure_deps
+  install_caddy "true"
+  if systemctl is-active --quiet caddy; then
+    systemctl restart caddy
+  else
+    systemctl start caddy
+  fi
+  ok "Caddy upgraded and running ($(caddy version | awk '{print $1}'))."
+}
+
 uninstall_caddy() {
   local svc
   step "Uninstall"
   warn "This will stop Caddy and remove caddy-deploy settings, backups, systemd drop-ins and the custom binary override."
-  warn "Your 3x-ui inbounds listen on 127.0.0.1 — after uninstalling, set them back to a public Listen/port"
-  warn "(or install another front), otherwise nothing is reachable from outside."
+  warn "Your 3x-ui inbounds listen on 127.0.0.1 — set them back to public Listen/port afterwards."
   confirm "Are you sure you want to continue?" "n" || return 0
 
   systemctl disable --now caddy >/dev/null 2>&1 || true
@@ -1254,7 +1329,7 @@ uninstall_caddy() {
   rm -rf "$STATE_DIR"
   ok "Removed caddy-deploy settings and overrides."
 
-  if confirm "Also purge the Caddy apt package and /etc/caddy?" "n"; then
+  if confirm "Also purge the Caddy apt package and /etc/caddy (including custom.d)?" "n"; then
     apt-get purge -y -qq caddy >/dev/null 2>&1 || true
     rm -rf /etc/caddy
     ok "Caddy package and /etc/caddy removed."
@@ -1281,9 +1356,13 @@ update_script() {
     rm -f "$tmp"
     info "This copy (v${VERSION}) is newer than the repository (v${remote_ver}) — not overwriting."
   else
-    install -m 755 "$tmp" "$0"
+    if confirm "Update caddy.sh from v${VERSION} → v${remote_ver}?" "y"; then
+      install -m 755 "$tmp" "$0"
+      ok "Updated caddy.sh: v${VERSION} → v${remote_ver}. Run it again to use the new version."
+    else
+      info "Update cancelled."
+    fi
     rm -f "$tmp"
-    ok "Updated caddy.sh: v${VERSION} → v${remote_ver}. Run it again to use the new version."
   fi
 }
 
@@ -1291,6 +1370,7 @@ reload_caddy_cli() {
   local errfile
   [[ -f "$CADDYFILE" ]] || die "No Caddyfile found at ${CADDYFILE}."
   load_cf_env
+  install -d -m 755 "$CUSTOM_DIR"
   errfile="$(mktemp)"
   if ! caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>"$errfile"; then
     err "Validation failed:"
@@ -1323,6 +1403,7 @@ deploy() {
 reapply() {
   step "Applying configuration"
   ensure_deps
+  free_ports
   install_caddy
   open_firewall
   setup_fallback
@@ -1340,9 +1421,10 @@ menu() {
     printf '  %s4)%s REALITY on port 443 (on/off)\n' "$B" "$N"
     printf '  %s5)%s Full reconfigure\n' "$B" "$N"
     printf '  %s6)%s Show status & health check\n' "$B" "$N"
-    printf '  %s7)%s Restore backup\n' "$B" "$N"
-    printf '  %s8)%s Uninstall\n' "$B" "$N"
-    printf '  %s9)%s Quit\n\n' "$B" "$N"
+    printf '  %s7)%s Upgrade Caddy binary (keep routes)\n' "$B" "$N"
+    printf '  %s8)%s Restore backup\n' "$B" "$N"
+    printf '  %s9)%s Uninstall\n' "$B" "$N"
+    printf '  %s0)%s Quit\n\n' "$B" "$N"
     choice="$(ask "Choose" "1")"
     case "$choice" in
       1) step "Add route"; show_routes; echo; prompt_locations; reapply; return 0 ;;
@@ -1351,10 +1433,11 @@ menu() {
       4) step "REALITY on 443"; configure_reality; reapply; return 0 ;;
       5) step "Full reconfigure"; gather_full; deploy; return 0 ;;
       6) show_status ;;
-      7) restore_backup ;;
-      8) uninstall_caddy ;;
-      9|q|Q) exit 0 ;;
-      *) err "Pick 1-9." ;;
+      7) upgrade_caddy_binary ;;
+      8) restore_backup ;;
+      9) uninstall_caddy ;;
+      0|q|Q) exit 0 ;;
+      *) err "Pick 0-9." ;;
     esac
   done
 }
@@ -1364,29 +1447,34 @@ usage() {
 Usage: sudo bash caddy.sh [command]
 
 Commands:
-  (none)    Launch interactive installer / management menu
-  status    Show Caddy status, SSL expiry, and live backend port checks
-  logs      Follow live Caddy systemd logs
-  reload    Validate Caddyfile and reload Caddy
-  update    Self-update caddy.sh from GitHub
-  version   Print the script version
-  help      Show this help message
+  (none)         Launch interactive installer / management menu
+  status         Show Caddy status, SSL expiry, and live backend port checks
+  logs           Follow live Caddy systemd logs
+  reload         Validate Caddyfile and reload Caddy
+  upgrade-caddy  Rebuild/upgrade the Caddy binary (preserving routes)
+  update         Self-update caddy.sh from GitHub
+  version        Print the script version
+  help           Show this help message
 EOF
 }
 
 main() {
   case "${1:-}" in
-    -h|--help|help) usage; exit 0 ;;
+    -h|--help|help)       usage; exit 0 ;;
     version|-v|--version) echo "caddy.sh v${VERSION}"; exit 0 ;;
-    logs)           require_root; exec journalctl -u caddy -n 50 -f ;;
-    reload)         require_root; reload_caddy_cli; exit 0 ;;
-    update)         update_script; exit 0 ;;
+    logs)                 require_root; exec journalctl -u caddy -n 50 -f ;;
+    reload)               require_root; reload_caddy_cli; exit 0 ;;
+    update)               update_script; exit 0 ;;
+    upgrade-caddy)
+      require_root; require_apt; acquire_lock
+      [[ -f "$CONF_FILE" ]] && load_state
+      upgrade_caddy_binary; exit 0
+      ;;
     status)
       require_root
       [[ -f "$CONF_FILE" ]] || die "No existing setup found in ${CONF_FILE}."
       load_state
-      show_status
-      exit 0
+      show_status; exit 0
       ;;
     "") ;;
     *) err "Unknown command: $1"; usage; exit 1 ;;
